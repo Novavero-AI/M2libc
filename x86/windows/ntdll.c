@@ -31,14 +31,22 @@
  * RtlDosPathNameToNtPathName_U does that last conversion; __ntobject does the
  * rest, and is what the routines below hand a filename to ntdll with.
  *
- * Widening is done by putting a zero byte after each byte, which is right for
- * ASCII and wrong for everything else.  A path with a character above 127 in
- * it will not survive this, and this is not the layer that could say so.
+ * A filename arrives as UTF-8 and is converted by __utf8_to_utf16 in
+ * x86/windows/utf8.c, which comes before this file in every program's list.
+ * One that is not UTF-8 has no conversion: __widen answers NULL for it, and
+ * so do __dosustring and __ntobject, which every caller already takes to mean
+ * the call has failed.  What ntdll hands back, the working directory among
+ * it, goes the other way through __narrow.
  *
- * Nothing here frees anything.  The buffer RtlDosPathNameToNtPathName_U
- * allocates comes from ntdll's own heap and is leaked, as it already was in
- * the assembly this replaces; the rest comes from a malloc that never returns
- * memory anyway.  These are programs that run once over one input and exit.
+ * A routine here frees, on every path, what it allocated for itself and is
+ * not handing back: a buffer __widen or __narrow could not fill, a name
+ * __dosustring will not take, and the UTF-16 copy __ntobject converts from,
+ * with the UNICODE_STRING it made for an NT path it did not get.  What it
+ * hands back, a widened name, a UNICODE_STRING or an OBJECT_ATTRIBUTES, is
+ * its caller's, and the callers in this port keep it: a few words and a path
+ * a call, in programs that run once over one input and exit.  So is the
+ * buffer RtlDosPathNameToNtPathName_U allocates for an NT path, which comes
+ * from ntdll's own heap.
  */
 
 #ifndef __NTDLL_C
@@ -47,6 +55,7 @@
 #define NULL 0
 
 void* calloc(int count, int size);
+void free(void* ptr);
 
 /* An ntdll routine, by the slot resolve_all put it in. */
 void* __ntdll(int slot)
@@ -285,24 +294,51 @@ int* __stdslot(int n)
 	    "call %__stdslot");
 }
 
-/* An ASCII string as the UTF-16 ntdll insists on. */
+/* How many UTF-16 units come before the zero one that ends w. */
+int __wide_length(char* w)
+{
+	int n;
+
+	n = 0;
+	while(0 != __utf16_get(w + (2 * n))) n = n + 1;
+	return n;
+}
+
+/* A UTF-8 string as the UTF-16 ntdll insists on, in memory of its own, or
+ * NULL if it is not UTF-8.  No string widens to more units than it has
+ * bytes. */
 char* __widen(char* s)
 {
 	int n;
-	int i;
 	char* w;
 
 	n = 0;
 	while(0 != s[n]) n = n + 1;
 
-	w = calloc(n + 2, 2);
-	i = 0;
-	while(i < n)
+	w = calloc(n + 1, 2);
+	if(0 > __utf8_to_utf16(s, w, n))
 	{
-		w[2 * i] = s[i];
-		i = i + 1;
+		free(w);
+		return NULL;
 	}
 	return w;
+}
+
+/* A UTF-16 string from ntdll as UTF-8, in memory of its own, or NULL if it is
+ * not UTF-16: Windows lets a name hold a surrogate with no pair, and UTF-8
+ * has nothing to spell one with.  No unit narrows to more than three
+ * bytes. */
+char* __narrow(char* w)
+{
+	char* s;
+
+	s = calloc((3 * __wide_length(w)) + 1, 1);
+	if(0 > __utf16_to_utf8(w, s))
+	{
+		free(s);
+		return NULL;
+	}
+	return s;
 }
 
 /* A UNICODE_STRING over a DOS path: two words, the first holding Length and
@@ -310,37 +346,58 @@ char* __widen(char* s)
  * lengths are in bytes, and MaximumLength counts the terminator that Length
  * does not.  RtlSetCurrentDirectory_U and RtlCreateProcessParameters are the
  * callers that want a DOS path, or a command line, in this shape rather than
- * the NT path __ntobject produces. */
+ * the NT path __ntobject produces.  NULL if the path is not UTF-8, or is
+ * longer than the 32766 units whose length and terminator both fit in 16
+ * bits. */
 int* __dosustring(char* path)
 {
+	char* wide;
 	int n;
 	int* u;
 
-	n = 0;
-	while(0 != path[n]) n = n + 1;
+	wide = __widen(path);
+	if(NULL == wide) return NULL;
+	n = __wide_length(wide);
+	if(n > 32766)
+	{
+		free(wide);
+		return NULL;
+	}
 
 	u = calloc(2, 4);
 	u[0] = (2 * n) + (65536 * ((2 * n) + 2));
-	u[1] = __widen(path);
+	u[1] = wide;
 	return u;
 }
 
 /* An OBJECT_ATTRIBUTES naming a file: six words, of which only the length, the
- * name and the attributes are ever anything but zero.  NULL if the path could
- * not be turned into an NT path at all. */
+ * name and the attributes are ever anything but zero.  NULL if the path is
+ * not UTF-8 or could not be turned into an NT path at all. */
 int* __ntobject(char* path)
 {
 	int (*RtlDosPathNameToNtPathName_U)(int, int, int, int);
 	char* wide;
 	int* name;
 	int* oa;
+	int converted;
+
+	wide = __widen(path);
+	if(NULL == wide) return NULL;
 
 	RtlDosPathNameToNtPathName_U = __ntdll_resolve("RtlDosPathNameToNtPathName_U");
 	name = calloc(2, 4);
-	wide = __widen(path);
 
-	/* forwards: RtlDosPathNameToNtPathName_U(wide, name, NULL, NULL) */
-	if(0 == RtlDosPathNameToNtPathName_U(0, 0, name, wide)) return NULL;
+	/* forwards: RtlDosPathNameToNtPathName_U(wide, name, NULL, NULL), whose
+	 * BOOLEAN is the low byte of what comes back.  The NT path it writes
+	 * into name is in a buffer of its own, so wide is done with either
+	 * way. */
+	converted = 255 & RtlDosPathNameToNtPathName_U(0, 0, name, wide);
+	free(wide);
+	if(0 == converted)
+	{
+		free(name);
+		return NULL;
+	}
 
 	oa = calloc(6, 4);
 	oa[0] = 24;                          /* Length: the size of this struct */

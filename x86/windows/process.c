@@ -266,9 +266,8 @@ char* __cmdline(char** argv)
 }
 
 /* envp as the block Windows wants: the entries one after another in UTF-16,
- * each ended by a zero, and a second zero after the last.  NULL in means NULL
- * out, which tells RtlCreateProcessParameters to give the child this
- * process's environment rather than a new one. */
+ * each ended by a zero, and a second zero after the last.  NULL if an entry
+ * is not UTF-8. */
 char* __envblock(char** envp)
 {
 	int n;
@@ -276,8 +275,7 @@ char* __envblock(char** envp)
 	int j;
 	char* w;
 	int at;
-
-	if(NULL == envp) return NULL;
+	int units;
 
 	n = 0;
 	i = 0;
@@ -289,21 +287,18 @@ char* __envblock(char** envp)
 		i = i + 1;
 	}
 
-	/* One more character for the zero that ends the block, and calloc has
-	 * already written every zero this needs. */
+	/* An entry is no more units than it has bytes, so n units hold every
+	 * entry and the zero after it, and what is left of them is room enough
+	 * for the next.  The block ends with a zero of its own, and with no
+	 * entries it is two of them; calloc has written both. */
 	w = calloc(n + 2, 2);
 	at = 0;
 	i = 0;
 	while(NULL != envp[i])
 	{
-		j = 0;
-		while(0 != envp[i][j])
-		{
-			w[2 * at] = envp[i][j];
-			at = at + 1;
-			j = j + 1;
-		}
-		at = at + 1;
+		units = __utf8_to_utf16(envp[i], w + (2 * at), n - at);
+		if(0 > units) return NULL;
+		at = at + units + 1;
 		i = i + 1;
 	}
 	return w;
@@ -363,10 +358,24 @@ int __spawn_suspended(char* file_name, char** argv, char** envp, int* info)
 	if(NULL == oa) return -1;
 	ntpath = oa[2];                /* the UNICODE_STRING __ntobject made */
 
+	/* The quoting in __cmdline looks for spaces, tabs, quotes and
+	 * backslashes, and no byte of a UTF-8 sequence past ASCII is one of
+	 * those, so the line is quoted as bytes and widened whole.  An argument
+	 * or an environment entry that is not UTF-8 fails the spawn. */
 	line = __cmdline(argv);
 	image = __dosustring(file_name);
+	if(NULL == image) return -1;
 	cmd = __dosustring(line);
-	env = __envblock(envp);
+	if(NULL == cmd) return -1;
+
+	/* A NULL envp is a NULL block, which tells RtlCreateProcessParameters
+	 * to give the child this process's environment rather than a new one. */
+	env = NULL;
+	if(NULL != envp)
+	{
+		env = __envblock(envp);
+		if(NULL == env) return -1;
+	}
 	out = calloc(1, 4);
 
 	RtlCreateProcessParameters = __ntdll_resolve("RtlCreateProcessParameters");
@@ -1972,18 +1981,15 @@ int __clone_process_wow64fix()
  * the clone succeeds terminates the half-set-up child first, so a failed
  * fork() never leaves an orphaned suspended process behind. */
 
-/* This process's own image path, out of the PEB, narrowed the way everything
- * else in this port narrows.  Nothing calls it: fork clones this process
- * rather than starting the program again. */
+/* This process's own image path, out of the PEB, as UTF-8, or NULL if it is
+ * not UTF-16.  Nothing calls it: fork clones this process rather than
+ * starting the program again. */
 char* __self_path()
 {
 	int* slot;
 	int* pp;
 	char* wide;
-	char* out;
 	int addr;
-	int n;
-	int i;
 
 	/* __stdslot(0) is &ProcessParameters->StandardInput, at 0x18 into the
 	 * block, so 24 bytes back is the block itself -- counted in bytes, as a
@@ -1996,19 +2002,7 @@ char* __self_path()
 	pp = addr;
 	wide = pp[15];
 	if(NULL == wide) return NULL;
-
-	n = 0;
-	while(0 != wide[2 * n]) n = n + 1;
-
-	out = calloc(n + 1, 1);
-	i = 0;
-	while(i < n)
-	{
-		out[i] = wide[2 * i];
-		i = i + 1;
-	}
-	out[n] = 0;
-	return out;
+	return __narrow(wide);
 }
 
 /* fork: __clone_process_wow64fix, and nothing behind it.

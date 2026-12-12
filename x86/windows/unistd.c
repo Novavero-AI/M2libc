@@ -55,6 +55,7 @@
 /* Defined further along the file list than this, and used here. */
 void* calloc(int count, int size);
 void* malloc(unsigned size);
+void free(void* ptr);
 char* int2str(int x, int base, int signed_p);
 
 /* Fill in one field of a struct whose fields are fixed size character arrays,
@@ -203,6 +204,7 @@ int chdir(char* path)
 	/* The one ntdll call here that wants a DOS path rather than an NT one:
 	 * it does the conversion itself, and keeps the DOS path for getcwd. */
 	dos = __dosustring(path);
+	if(NULL == dos) return -1;
 	if(0 != RtlSetCurrentDirectory_U(dos)) return -1;
 	return 0;
 }
@@ -218,11 +220,17 @@ int fchdir(int fd)
 
 /* Returns the length including the terminator, as the Linux syscall does, or
  * -1.  RtlGetCurrentDirectory_U counts in bytes both ways, and when the buffer
- * is too small it returns the size it wanted rather than filling it. */
+ * is too small it returns the size it wanted rather than filling it.  The
+ * directory comes back in UTF-16 and is no shorter in UTF-8, so one that
+ * does not fit size units does not fit buf either; one that does is measured
+ * again once it is UTF-8.  A directory whose name is not UTF-16 has no UTF-8
+ * to return, and fails.  The two buffers it goes through are freed either
+ * way. */
 int _getcwd(char* buf, int size)
 {
 	int (*RtlGetCurrentDirectory_U)(int, int);
 	char* w;
+	char* s;
 	int room;
 	int bytes;
 	int n;
@@ -233,18 +241,24 @@ int _getcwd(char* buf, int size)
 	RtlGetCurrentDirectory_U = __ntdll_resolve("RtlGetCurrentDirectory_U");
 	/* forwards: RtlGetCurrentDirectory_U(room, w) */
 	bytes = RtlGetCurrentDirectory_U(w, room);
-	if(0 == bytes) return -1;
+	s = NULL;
+	if((0 != bytes) && ((bytes / 2) < size)) s = __narrow(w);
+	free(w);
+	if(NULL == s) return -1;
 
-	n = bytes / 2;
-	if(n >= size) return -1;
-
-	i = 0;
-	while(i < n)
+	n = 0;
+	while(0 != s[n]) n = n + 1;
+	if(n < size)
 	{
-		buf[i] = w[2 * i];
-		i = i + 1;
+		i = 0;
+		while(i <= n)
+		{
+			buf[i] = s[i];
+			i = i + 1;
+		}
 	}
-	buf[n] = 0;
+	free(s);
+	if(n >= size) return -1;
 	return n + 1;
 }
 

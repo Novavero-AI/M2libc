@@ -20,7 +20,8 @@
 # ntdll-i386.hex2 is linked in as well, so this file may call into it.  What it
 # adds on top is the part that is specific to C rather than to Windows:
 #
-#   _start            build argc and argv, call main, exit with what it returns
+#   _start            build argc, argv and envp, call main, exit with what it
+#                     returns
 #   __stdhandle       0, 1 and 2 mean stdin, stdout and stderr
 #   __read_byte       one byte from a FILE*, or -1
 #   __write_byte      one byte to a FILE*
@@ -63,6 +64,12 @@
 # M2libc/x86/windows/bootstrap.c is the other half: it is the C these are
 # reached from, and the two are meant to be read together.
 #
+# M2libc/x86/windows/utf8.c is the one piece of C this file calls rather than
+# is called by.  A C string is UTF-8 and Windows keeps the command line, the
+# environment and every file name in UTF-16, so _start and __open convert with
+# its __utf16_to_utf8 and __utf8_to_utf16, and it is compiled into every
+# program, with either C library.
+#
 # Upstream's x86/libc-core.M1 is fourteen instructions, because on Linux argc
 # and argv are already on the stack and exit is a syscall.  Neither is true
 # here.
@@ -74,41 +81,54 @@
 # writable and already zero.  This file divides it up, measured from :PE_end,
 # which is the last label the compiled program emits:
 #
-#   +0x00000   argv, 256 pointers
-#   +0x00400   the argument strings themselves
-#   +0x08000   one path, widened to UTF-16 for ntdll
-#   +0x10000   envp, 1024 pointers
-#   +0x11000   the environment strings themselves
-#   +0x20000   the heap, which is where malloc starts
+#   +0x00000   argv, 16385 pointers at most
+#   +0x11000   the argument strings themselves, in UTF-8, 98302 bytes at most
+#   +0x29000   one path, in UTF-16 for ntdll, 32767 units and a zero at most
+#   +0x39000   envp, and after its pointers the environment strings
+#              themselves, in UTF-8
+#   after it   the heap, which is where malloc starts
 #
-# Nothing checks these bounds.  A command line of more than 255 arguments or
-# 31KB, a path of more than 16383 characters, or an environment of more than
-# 1023 entries or 60KB, would run past its own area, and this is the layer
-# below the one that could report it.  The last pointer slot of argv and of
-# envp holds the NULL that ends it.
+# None of the four can be overrun.
+#
+# Windows keeps a command line as a counted string of at most 32767 UTF-16
+# units.  An argument takes a unit at least and is parted from the next by
+# another, so there are 16384 of them at most, and the NULL that ends argv is
+# pointer 16385.  next_token leaves each argument no longer than it found it,
+# ended by a zero where something it dropped was, and a unit is at most three
+# bytes of UTF-8: so the strings are longest when the whole line is one
+# argument, 98301 bytes and its NUL.
+#
+# A path is 32767 units at most, and __open opens no name that is longer:
+# __utf8_to_utf16 is told that is the most it may write, and refuses a name
+# that needs more rather than write past the buffer.
+#
+# The environment has no limit, so _start measures it before it converts it:
+# envp gets a pointer for each entry and one for its NULL, the strings get
+# three bytes for each unit of the block, and the heap starts where that
+# ends.  An environment so large that this would pass the end of the image is
+# refused before main, with a message.
 
 
 # Instructions for the code below, most of which M2libc/x86/x86_defs.M1 does
-# not name.  Twelve of these it does name, a few the code below does not use,
+# not name.  Eleven of these it does name, a few the code below does not use,
 # and cmp_eax, differs: x86_defs.M1 has 3D, which takes a 32-bit immediate,
 # where this has 83F8, which takes an 8-bit one, as every cmp_eax, in this
 # file passes.
 DEFINE add_ebx, 81C3
 DEFINE add_ecx, 81C1
-DEFINE add_edi, 81C7
 DEFINE add_edx, 81C2
+DEFINE add_edi, 81C7
 DEFINE add_esi, 81C6
 DEFINE call_[DWORD] FF15
 DEFINE cmp_eax, 83F8
+DEFINE ja 0F87
 DEFINE jg 0F8F
 DEFINE js 0F88
-DEFINE mov_al,[edx] 8A02
-DEFINE mov_al,[esi] 8A06
 DEFINE mov_ebp, BD
 DEFINE mov_ebx,ebp 89EB
 DEFINE mov_ecx, B9
 DEFINE mov_edi, BF
-DEFINE mov_edx,eax 89C2
+DEFINE mov_edx,esi 89F2
 DEFINE mov_esi, BE
 DEFINE mov_eax,[eax+BYTE] 8B40
 DEFINE mov_eax,[fs:DWORD] 64A1
@@ -126,8 +146,6 @@ DEFINE mov_[DWORD],ecx 890D
 DEFINE mov_eax,[DWORD] A1
 DEFINE mov_ebx,[DWORD] 8B1D
 DEFINE mov_[ebx],edi 893B
-DEFINE mov_[edi],al 8807
-DEFINE mov_[edi],BYTE C607
 DEFINE movzx_eax,BYTE_PTR_[DWORD] 0FB605
 DEFINE push_byte 6A
 DEFINE push_ecx 51
@@ -135,29 +153,156 @@ DEFINE push_edi 57
 DEFINE push_DWORD 68
 DEFINE push_[DWORD] FF35
 DEFINE sal_ebx, C1E3
-DEFINE test_al,al 84C0
+DEFINE shr_eax, C1E8
 DEFINE test_ebx,ebx 85DB
 
 
 # _start
 # Where the PE header sends us
-# Builds the argc and argv that main expects, calls it, and exits with what it
-# returns
+# Builds the argc, argv and envp that main expects, calls it, and exits with
+# what it returns
 #
 # cc_x86 gives a function its arguments below the frame pointer: the first at
 # ebp-4, the second at ebp-8, and so on, with the return address below those
 # and main's own locals below that.  So the three words pushed here, in this
 # order, are what main reads as argc, argv and envp.
 #
-# Nothing in the chain itself reads an environment -- the .cmd script passes
-# every path as an argument -- and for a long time this pushed a pointer to a
-# NULL and said so.  kaem does read one: a kaem script names what it runs
-# through ${variables}, and nova-nix, which drives this bootstrap from
-# outside, puts every path it wants used in the environment rather than on a
-# command line.  So the block is walked for real now, and costs nine
-# instructions in a program that does not care.
+# kaem reads the environment: a kaem script names what it runs through
+# ${variables}, and nova-nix, which drives this bootstrap from outside, puts
+# every path it wants used there rather than on a command line.  So the
+# block is converted into envp, entry by entry, for every program, whether
+# it reads its environment or not.
+#
+# Windows checks none of its UTF-16, so an argument or an environment entry
+# may hold a surrogate with no pair, and UTF-8 has no spelling for one.  An
+# argument like that leaves nothing to hand main that says what the program
+# was given, so main is not called: the program says which argument it was
+# and exits 1.  An environment entry like that is left out of envp, since a
+# variable this program may never read is no reason to stop it.
+#
+# The arguments and the environment come before __libc_init, because the heap
+# starts where the environment ends and the C library allocates as it sets
+# itself up.  Nothing here needs that library: the conversion is plain C and
+# the messages go out through __write_byte.
 :_start
 	call %resolve_all                           ; Find ntdll and resolve what we need from it
+
+	mov_ebp, &PE_end                            ; ARGV, the array of pointers
+	mov_ebx,ebp                                 ; Cursor into that array
+	mov_edi, &PE_end
+	add_edi, %0x11000                           ; STRINGS, after 16385 pointer slots and to spare
+	mov_ecx, %0                                 ; ARGC = 0
+
+	mov_eax,[fs:DWORD] %0x30                    ; TEB->PEB
+	mov_eax,[eax+BYTE] !16                      ; PEB->ProcessParameters
+	mov_esi,[eax+BYTE] !68                      ; ->CommandLine.Buffer, the cursor next_token walks
+
+:_start_arg
+	call %next_token                            ; The next argument, in UTF-16, or NULL
+	test_eax,eax                                ; Check for the end of the command line
+	je %_start_args_done                        ; Then we have them all
+
+	mov_[ebx],edi                               ; argv[argc] = where its UTF-8 will go
+	add_ebx, %4                                 ; Advance the array cursor
+	call %_start_narrow                         ; Which leaves EDI past that UTF-8
+	test_eax,eax
+	js %_start_bad_argument                     ; It has none, and ECX is which argument it is
+	add_ecx, %1                                 ; ARGC = ARGC + 1
+	jmp %_start_arg                             ; On to the next argument
+
+:_start_args_done
+	mov_eax, %0
+	mov_[ebx],eax                               ; argv[argc] = NULL, which main tests for
+
+	;; The environment.  Windows keeps it in the process parameters as one
+	;; block of UTF-16, each entry ended by a zero unit and a second zero
+	;; after the last.  It is walked twice: once to find how much room it
+	;; needs, which settles where its strings and the heap start, and once
+	;; to convert it.
+	;;
+	;; ECX still holds argc and EBP still holds argv; _start_narrow keeps
+	;; both and nothing else below writes either.
+	mov_eax,[fs:DWORD] %0x30                    ; TEB->PEB
+	mov_eax,[eax+BYTE] !16                      ; PEB->ProcessParameters
+	mov_esi,[eax+BYTE] !72                      ; ->Environment, at 0x48
+
+	mov_edi, &PE_end
+	add_edi, %0x39000                           ; ENVP, the array of pointers
+	add_edi, %4                                 ; Past the slot for the NULL that ends it
+	mov_edx,esi                                 ; The cursor for the first walk; ESI stays at the start
+
+:_start_env_count
+	mov_eax,edx
+	movzx_eax,WORD_PTR_[eax]                    ; The first unit of the next entry
+	test_eax,eax
+	je %_start_env_counted                      ; A zero where an entry starts ends the block
+	add_edi, %4                                 ; Past a slot for this entry
+
+:_start_env_count_unit
+	mov_eax,edx
+	movzx_eax,WORD_PTR_[eax]                    ; The unit EDX is at
+	add_edx, %2                                 ; UTF-16 advances two bytes at a time
+	test_eax,eax                                ; Check for the zero that ends the entry
+	jne %_start_env_count_unit
+	jmp %_start_env_count                       ; On to the next one
+
+	;; EDI is past a slot for every entry and one more, which is where the
+	;; strings start, and EDX is at the zero that ends the block.  Every unit
+	;; before that zero is at most three bytes of UTF-8, and the zero that
+	;; ends an entry is the one NUL that ends its string, so three bytes for
+	;; every two of the block is room for all of it.  The first test keeps
+	;; that sum from wrapping; 0x08400000 is where the image ends, which is
+	;; __HEAP_IMAGE_END in M2libc/stdlib.c.
+:_start_env_counted
+	mov_ebx,edx
+	mov_eax,esi
+	sub_ebx,eax                                 ; The size of the block, in bytes
+	cmp_ebx, %0x08000000                        ; A block the size of the image
+	ja %_start_bad_environment                  ; Is more than there is room for
+	mov_eax,ebx
+	shr_eax, !1                                 ; Its units
+	add_eax,ebx                                 ; Three bytes for each
+	add_eax,edi                                 ; Past the strings, if they take all of it
+	mov_ebx,eax
+	cmp_ebx, %0x08400000                        ; The end of the image
+	ja %_start_bad_environment
+	mov_[DWORD],eax &__heap_start_at            ; The heap starts there
+
+	mov_ebx, &PE_end
+	add_ebx, %0x39000                           ; ENVP again, and the cursor into it
+
+:_start_env_entry
+	mov_eax,esi
+	movzx_eax,WORD_PTR_[eax]                    ; The first unit of the next entry
+	test_eax,eax
+	je %_start_env_done                         ; A zero where an entry starts ends the block
+
+	mov_[ebx],edi                               ; envp[n] = where its UTF-8 goes, if it has any
+	mov_eax,esi                                 ; The entry, in UTF-16
+	call %_start_narrow                         ; Which leaves EDI past that UTF-8
+	test_eax,eax
+	js %_start_env_skip                         ; It has none: the slot and the room are the next entry's
+	add_ebx, %4
+
+:_start_env_skip
+	mov_eax,esi
+	movzx_eax,WORD_PTR_[eax]                    ; The unit ESI is at
+	add_esi, %2                                 ; UTF-16 advances two bytes at a time
+	test_eax,eax                                ; Check for the zero that ends the entry
+	jne %_start_env_skip                        ; The next entry starts after it
+	jmp %_start_env_entry                       ; On to the next one
+
+:_start_env_done
+	mov_eax, %0
+	mov_[ebx],eax                               ; envp[n] = NULL, which ends envp
+
+	mov_ebx, &PE_end
+	add_ebx, %0x39000                           ; envp, the array just built
+
+	push_ecx                                    ; argc, which main reads at ebp-4
+	push_ebp                                    ; argv, at ebp-8
+	push_ebx                                    ; envp, at ebp-12
+
 	call %__libc_init                           ; Whatever the C library above wants set up
 
 	mov_eax,[DWORD] &__fork_child_flag          ; Did a fork put us here rather than a user?
@@ -200,83 +345,6 @@ DEFINE test_ebx,ebx 85DB
 	jmp %_start_park
 
 :_start_main
-
-	mov_ebp, &PE_end                            ; ARGV, the array of pointers
-	mov_ebx,ebp                                 ; Cursor into that array
-	mov_edi, &PE_end
-	add_edi, %1024                              ; STRINGS, after 256 pointer slots
-	mov_ecx, %0                                 ; ARGC = 0
-
-	mov_eax,[fs:DWORD] %0x30                    ; TEB->PEB
-	mov_eax,[eax+BYTE] !16                      ; PEB->ProcessParameters
-	mov_esi,[eax+BYTE] !68                      ; ->CommandLine.Buffer, the cursor next_token walks
-
-:_start_arg
-	call %next_token                            ; The next argument, in UTF-16, or NULL
-	test_eax,eax                                ; Check for the end of the command line
-	je %_start_args_done                        ; Then we have them all
-
-	mov_[ebx],edi                               ; argv[argc] = where its narrow copy will go
-	add_ebx, %4                                 ; Advance the array cursor
-	add_ecx, %1                                 ; ARGC = ARGC + 1
-	mov_edx,eax                                 ; The UTF-16 source
-
-:_start_narrow
-	mov_al,[edx]                                ; Low byte of the UTF-16 unit
-	mov_[edi],al                                ; Which for ASCII is the whole character
-	add_edi, %1
-	add_edx, %2                                 ; UTF-16 advances two bytes at a time
-	test_al,al                                  ; Check for the NUL
-	jne %_start_narrow                          ; Which is copied and then ends the loop
-	jmp %_start_arg                             ; On to the next argument
-
-:_start_args_done
-	mov_eax, %0
-	mov_[ebx],eax                               ; argv[argc] = NULL, which main tests for
-
-	;; The environment.  Windows keeps it in the process parameters as one
-	;; block of UTF-16, each entry ended by a zero and a second zero after
-	;; the last, so this is the same narrowing loop as above with a
-	;; different way of knowing when to stop.
-	;;
-	;; ECX still holds argc and EBP still holds argv; nothing below writes
-	;; either.
-	mov_eax,[fs:DWORD] %0x30                    ; TEB->PEB
-	mov_eax,[eax+BYTE] !16                      ; PEB->ProcessParameters
-	mov_esi,[eax+BYTE] !72                      ; ->Environment, at 0x48
-
-	mov_ebx, &PE_end
-	add_ebx, %0x10000                           ; ENVP, the array of pointers
-	mov_edi, &PE_end
-	add_edi, %0x11000                           ; and the strings, after 1024 slots
-
-:_start_env_entry
-	mov_al,[esi]                                ; The first byte of the next entry
-	test_al,al
-	je %_start_env_done                         ; A zero where an entry starts ends the block
-
-	mov_[ebx],edi                               ; envp[n] = where its narrow copy goes
-	add_ebx, %4
-
-:_start_env_narrow
-	mov_al,[esi]
-	mov_[edi],al
-	add_edi, %1
-	add_esi, %2                                 ; UTF-16 advances two bytes at a time
-	test_al,al                                  ; Check for the NUL
-	jne %_start_env_narrow                      ; Which is copied and then ends the entry
-	jmp %_start_env_entry                       ; On to the next one
-
-:_start_env_done
-	mov_eax, %0
-	mov_[ebx],eax                               ; envp[n] = NULL, which ends envp
-
-	mov_ebx, &PE_end
-	add_ebx, %0x10000                           ; envp, the array just built
-
-	push_ecx                                    ; argc, which main reads at ebp-4
-	push_ebp                                    ; argv, at ebp-8
-	push_ebx                                    ; envp, at ebp-12
 	mov_ebp,esp
 	add_ebp, %12                                ; ebp is 4 above the argc that was pushed first
 	call %FUNCTION_main
@@ -285,6 +353,117 @@ DEFINE test_ebx,ebx 85DB
 	call %__libc_fini                           ; Whatever the C library above wants done on the way out
 	push_byte !-1                               ; ProcessHandle = NtCurrentProcess pseudo-handle
 	call_[DWORD] &fn_exit                       ; Does not return
+
+
+# _start_narrow function
+# Receives a UTF-16 string in EAX and, in EDI, where its UTF-8 is to go
+# Returns its length in EAX, with EDI past that UTF-8 and the NUL that ends it,
+# or -1 in EAX, with EDI where it was, if the string is not UTF-16
+# Keeps EBX, ECX, ESI and EBP
+#
+# The conversion is __utf16_to_utf8 in M2libc/x86/windows/utf8.c, which is C,
+# so it is called the way compiled C calls a function: the arguments pushed
+# first to last, with EBP just above the first.  Compiled C hands back EBP and
+# the stack pointer as it found them and nothing else, so what _start keeps in
+# the other registers is saved here.
+:_start_narrow
+	push_ebx                                    ; The cursor into argv or envp
+	push_ecx                                    ; argc
+	push_esi                                    ; The cursor into the command line or the environment
+	push_ebp                                    ; argv
+	push_edi                                    ; Where the UTF-8 starts, wanted again below
+	push_eax                                    ; First argument: the UTF-16
+	push_edi                                    ; Second argument: where its UTF-8 goes
+	mov_ebp,esp
+	add_ebp, %8                                 ; C reads its first argument at ebp-4
+	call %FUNCTION___utf16_to_utf8              ; The length in bytes, or -1
+	add_esp, %8                                 ; Drop the two arguments
+	pop_edi
+	pop_ebp
+	pop_esi
+	pop_ecx
+	pop_ebx
+	test_eax,eax
+	js %_start_narrow_done                      ; There is no UTF-8 for it
+	push_eax                                    ; The length, which is what comes back
+	add_eax,edi                                 ; Past the UTF-8
+	add_eax, %1                                 ; And the NUL after it
+	mov_edi,eax
+	pop_eax
+
+:_start_narrow_done
+	ret
+
+
+# The two ways _start ends without calling main.  Each says why on stderr
+# and exits 1.  ECX is the number of the argument that is not UTF-16, counted
+# as argv counts it, and is put by before the first write: a call into ntdll
+# keeps no register it does not have to.
+:_start_bad_argument
+	push_ecx
+	mov_esi, &_start_bad_argument_text
+	call %_start_say
+	pop_eax                                     ; Which argument
+	call %_start_say_number
+	mov_esi, &_start_not_utf16_text
+	call %_start_say
+	mov_eax, %1
+	jmp %__exit                                 ; Does not return
+
+:_start_bad_environment
+	mov_esi, &_start_bad_environment_text
+	call %_start_say
+	mov_eax, %1
+	jmp %__exit                                 ; Does not return
+
+:_start_bad_argument_text
+	"argv["
+
+:_start_not_utf16_text
+	"] is not UTF-16: a surrogate has no pair
+"
+
+:_start_bad_environment_text
+	"the environment is too large for this program's memory
+"
+
+
+# _start_say function
+# Receives a string in ESI
+# Writes it to stderr
+:_start_say
+	mov_eax,esi
+	movzx_eax,BYTE_PTR_[eax]                    ; The next byte of it
+	test_eax,eax
+	je %_start_say_done                         ; Its NUL ends it
+	mov_ebx,eax                                 ; The byte
+	mov_eax, %2                                 ; stderr
+	call %__write_byte
+	add_esi, %1
+	jmp %_start_say
+
+:_start_say_done
+	ret
+
+
+# _start_say_number function
+# Receives a number in EAX
+# Writes it to stderr, in decimal
+:_start_say_number
+	xor_edx,edx
+	mov_ebx, %10
+	div_ebx                                     ; EAX = the digits before the last, EDX = the last
+	push_edx                                    ; Which is written after them
+	test_eax,eax
+	je %_start_say_number_digit                 ; There are none before it
+	call %_start_say_number
+
+:_start_say_number_digit
+	pop_ebx
+	add_ebx, %48                                ; The digit, in ASCII
+	mov_eax, %2                                 ; stderr
+	call %__write_byte
+	ret
 
 
 # __stdhandle function
@@ -365,26 +544,31 @@ DEFINE test_ebx,ebx 85DB
 # Receives char* name in EAX and, in EBX, nonzero to write and zero to read
 # Returns a handle in EAX, or 0
 #
-# ntdll takes UTF-16 and nothing else, so the name is widened first.  ASCII
-# widens by putting a zero after every byte; anything else in a path will not
-# survive, and this is not the layer that could tell you so.
+# ntdll takes UTF-16 and nothing else, so the name, which is UTF-8, is
+# converted first: by __utf8_to_utf16 in M2libc/x86/windows/utf8.c, called as
+# _start_narrow calls its counterpart.  A name that is not UTF-8 names no
+# file, and comes back as 0, like a file that could not be opened.  So does a
+# name of more than 32767 units, which is longer than a path may be, and
+# which the conversion stops at rather than write past the path buffer.
 :__open
-	mov_edx,eax                                 ; The narrow source
-	mov_edi, &PE_end
-	add_edi, %0x8000                            ; The path buffer, past the arguments
-	push_edi                                    ; Where it starts, for after the loop
+	push_ebp                                    ; The C this was called from wants its own back
+	push_ebx                                    ; Reading or writing, kept across the call
+	push_eax                                    ; First argument: the name
+	mov_eax, &PE_end
+	add_eax, %0x29000                           ; The path buffer, past the arguments
+	push_eax                                    ; Second argument: where its UTF-16 goes
+	push_DWORD %32767                           ; Third argument: the most units a path may be
+	mov_ebp,esp
+	add_ebp, %12                                ; C reads its first argument at ebp-4
+	call %FUNCTION___utf8_to_utf16              ; The length in UTF-16 units, or -1
+	add_esp, %12                                ; Drop the three arguments
+	pop_ebx
+	pop_ebp
+	test_eax,eax
+	js %__open_no_file                          ; No file has a name that is not UTF-8, or one that long
 
-:__open_widen
-	mov_al,[edx]
-	mov_[edi],al                                ; The character
-	add_edi, %1
-	mov_[edi],BYTE !0                           ; And the zero above it
-	add_edi, %1
-	add_edx, %1
-	test_al,al                                  ; Check for the NUL
-	jne %__open_widen                           ; Which is widened and then ends the loop
-
-	pop_eax                                     ; The widened path
+	mov_eax, &PE_end
+	add_eax, %0x29000                           ; The path, in UTF-16
 	test_ebx,ebx                                ; Reading or writing
 	jne %__open_write
 
@@ -396,6 +580,10 @@ DEFINE test_ebx,ebx 85DB
 	mov_ecx, %0x40100000                        ; GENERIC_WRITE|SYNCHRONIZE
 	mov_edx, %5                                 ; FILE_OVERWRITE_IF: made or emptied
 	jmp %open_file                              ; Which returns the handle, or 0
+
+:__open_no_file
+	mov_eax, %0                                 ; No handle
+	ret
 
 
 # __close function
@@ -464,10 +652,15 @@ DEFINE test_ebx,ebx 85DB
 # __heap_start function
 # Receives nothing
 # Returns the first address malloc may hand out
+#
+# Which is past the arguments, the path buffer and the environment, and so
+# wherever _start found the last of those to end.
 :__heap_start
-	mov_eax, &PE_end
-	add_eax, %0x20000                           ; Past the arguments, the path buffer and the environment
+	mov_eax,[DWORD] &__heap_start_at
 	ret
+
+:__heap_start_at
+	NULL
 
 
 # __teb function
