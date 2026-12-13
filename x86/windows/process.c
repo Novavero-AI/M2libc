@@ -342,6 +342,7 @@ int __spawn_suspended(char* file_name, char** argv, char** envp, int* info)
 {
 	int (*RtlCreateProcessParameters)(int, int, int, int, int, int, int, int, int, int);
 	int (*RtlCreateUserProcess)(int, int, int, int, int, int, int, int, int, int);
+	int (*NtClose)(int);
 	int* oa;
 	int* ntpath;
 	int* image;
@@ -351,7 +352,9 @@ int __spawn_suspended(char* file_name, char** argv, char** envp, int* info)
 	int* out;
 	int* params;
 	int* slot;
-	int h;
+	int in_h;
+	int out_h;
+	int err_h;
 	int rc;
 
 	oa = __ntobject(file_name);
@@ -392,14 +395,14 @@ int __spawn_suspended(char* file_name, char** argv, char** envp, int* info)
 	 * inheritable is actually copied into the child, and the three this
 	 * process was given need not be. */
 	slot = __stdslot(0);
-	h = slot[0];
-	params[6] = __inheritable(h);
+	in_h = slot[0];
+	params[6] = __inheritable(in_h);
 	slot = __stdslot(1);
-	h = slot[0];
-	params[7] = __inheritable(h);
+	out_h = slot[0];
+	params[7] = __inheritable(out_h);
 	slot = __stdslot(2);
-	h = slot[0];
-	params[8] = __inheritable(h);
+	err_h = slot[0];
+	params[8] = __inheritable(err_h);
 
 	/* STARTF_USESTDHANDLES, in WindowFlags at 0x68 into the block, which is
 	 * what stops the three handles just written from being thrown away
@@ -412,6 +415,16 @@ int __spawn_suspended(char* file_name, char** argv, char** envp, int* info)
 	/* forwards: RtlCreateUserProcess(ntpath, OBJ_CASE_INSENSITIVE, params,
 	 *                                NULL, NULL, NULL, TRUE, NULL, NULL, info) */
 	rc = RtlCreateUserProcess(info, 0, 0, 1, 0, 0, 0, params, 0x40, ntpath);
+
+	/* A child is given its copies of the inheritable handles as it is made,
+	 * so the three duplicates made for it are closed now, whether it was made
+	 * or not: left open, they would be three more handles in this process for
+	 * every program it started.  One that is the original, because its
+	 * duplicate failed, stays. */
+	NtClose = __ntdll_resolve("NtClose");
+	if(params[6] != in_h) NtClose(params[6]);
+	if(params[7] != out_h) NtClose(params[7]);
+	if(params[8] != err_h) NtClose(params[8]);
 	if(0 != rc) return -1;
 
 	return info[1];
@@ -566,17 +579,25 @@ int waitpid(int pid, int* status_ptr, int options)
  * and reaching for the same name means that one #ifdef answers for both.
  *
  * The lines down to the wait are execve without the exit -- a shell has more
- * script to read once the command is done.
+ * script to read once the command is done.  The pid is the process handle
+ * __spawn opened, and nothing but this call ever sees it, so it is closed
+ * once the wait is over: a shell would otherwise keep a handle, and with it
+ * the exited process, for every command it ran.
  */
 int spawn(char* file_name, char** argv, char** envp)
 {
+	int (*NtClose)(int);
 	int pid;
 	int status;
+	int waited;
 
 	pid = __spawn(file_name, argv, envp);
 	if(0 >= pid) return -1;
 
-	if(0 > waitpid(pid, &status, 0)) return -1;
+	waited = waitpid(pid, &status, 0);
+	NtClose = __ntdll_resolve("NtClose");
+	NtClose(pid);
+	if(0 > waited) return -1;
 	if(0 != (127 & status)) return 127 & status;
 	return status / 256;
 }
