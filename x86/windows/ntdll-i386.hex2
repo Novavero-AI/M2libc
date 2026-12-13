@@ -212,7 +212,9 @@
 # open_file(eax = path, ecx = DesiredAccess, edx = CreateDisposition)
 # -> handle, or 0 if the file could not be opened.
 # RtlDosPathNameToNtPathName_U turns the DOS path into the NT path NtCreateFile
-# needs, resolving a relative path against the working directory.
+# needs, resolving a relative path against the working directory.  A path it
+# cannot convert -- an empty one, or a relative one whose full path is longer
+# than a path may be -- comes back as 0 without NtCreateFile being asked.
 # FILE_SYNCHRONOUS_IO_NONALERT keeps the file position in the I/O manager, which
 # is why every read and write passes a NULL ByteOffset and still advances.
 # The path is UTF-16, which is the only kind ntdll takes.
@@ -227,6 +229,8 @@
 	68 &nt_path                 ; push nt_path                # NtPathName (UNICODE_STRING, ntdll allocates the buffer)
 	50                          ; push eax                    # DosPathName
 	FF 15 &fn_rtlpath           ; call [fn_rtlpath]           # resolves a relative path against the working directory
+	84 C0                       ; test al, al                 # FALSE: the path has no NT path
+	0F 84 %open_file.fail       ; je open_file.fail
 	C7 05 &oa 18 00 00 00       ; mov dword [oa], 0x18        # OBJECT_ATTRIBUTES.Length = 24 (x86 sizeof)
 	C7 05 &oa_root 00 00 00 00  ; mov dword [oa+4], 0x0       # OBJECT_ATTRIBUTES.RootDirectory = NULL
 	C7 05 &oa_name &nt_path     ; mov dword [oa+8], nt_path   # OBJECT_ATTRIBUTES.ObjectName = &nt_path
