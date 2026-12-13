@@ -57,7 +57,7 @@
  *   fork()                     twice-returning, 0 in the child
  *   __spawn(path, argv, envp)  start a program; a handle to it comes back
  *   waitpid(pid, &status, 0)   wait for one of those to finish
- *   execve(path, argv, envp)   __spawn and waitpid, and then exit as it did
+ *   execve(path, argv, envp)   __spawn, a wait, and then exit as it did
  *
  * fork and execve together do what fork and exec do anywhere.  __spawn is the
  * cheaper way to say the same thing when the child is only ever going to
@@ -449,14 +449,11 @@ int __spawn(char* file_name, char** argv, char** envp)
 	return pid;
 }
 
-/* Wait for one of those to finish.  options is accepted and ignored: WNOHANG
- * would be a zero timeout on the wait below, and nothing here asks for it.
- *
- * The status goes back in the shape POSIX put it in, with the exit code in the
- * second byte up, so that a caller's WEXITSTATUS shifts it back down and gets
- * what the child returned.  Nothing here can be killed by a signal, so the low
- * byte -- which is where that would be reported -- is always zero. */
-int waitpid(int pid, int* status_ptr, int options)
+/* Wait for one of those to finish, and put what it ended with in
+ * exit_status[0] as Windows keeps it: the number it passed to exit, or, if
+ * it crashed, the NTSTATUS of the exception that ended it.  Returns 0, or -1
+ * if it could not be waited for. */
+int __wait_exit_status(int pid, int* exit_status)
 {
 	int (*NtWaitForSingleObject)(int, int, int);
 	int (*NtQueryInformationProcess)(int, int, int, int, int);
@@ -476,50 +473,130 @@ int waitpid(int pid, int* status_ptr, int options)
 	/* forwards: NtQueryInformationProcess(pid, ProcessBasicInformation, basic,
 	 *                                     24, NULL) */
 	rc = NtQueryInformationProcess(0, 24, basic, 0, pid);
+	if(0 == rc) exit_status[0] = basic[0];
+	free(basic);
 	if(0 != rc) return -1;
+	return 0;
+}
 
-	if(NULL != status_ptr) status_ptr[0] = 256 * basic[0];
+/* The signals a crash is reported as, numbered as POSIX systems number them,
+ * Linux on every architecture M2libc targets among them.  No M2libc header
+ * names a signal, so this file names the ones it uses, as fcntl.c and
+ * unistd.c name the constants they use. */
+#define SIGINT 2
+#define SIGILL 4
+#define SIGABRT 6
+#define SIGFPE 8
+#define SIGSEGV 11
+
+/* The status word POSIX's waitpid gives for a process that ended with
+ * exit_status, as __wait_exit_status reads it.
+ *
+ * A process that does not handle an exception is ended with the exception's
+ * code.  The codes Windows names for the exceptions it raises, the
+ * EXCEPTION_ constants of minwinbase.h, and STATUS_CONTROL_C_EXIT beside
+ * them, are NTSTATUS values of error severity, the top two bits set, but for
+ * four warnings, the top two bits 10:
+ *
+ *   0x80000001  STATUS_GUARD_PAGE_VIOLATION
+ *   0x80000002  STATUS_DATATYPE_MISALIGNMENT
+ *   0x80000003  STATUS_BREAKPOINT
+ *   0x80000004  STATUS_SINGLE_STEP
+ *
+ * A status of error severity, or one of those four, is a crash, reported as
+ * killed by a signal in the low seven bits, where WIFSIGNALED and WTERMSIG
+ * look for it.  Six statuses have a signal of their own, the one Linux
+ * raises for the same fault, so that a caller sees a crashed child as it
+ * would there, and every other crash is SIGABRT:
+ *
+ *   0xC0000005  STATUS_ACCESS_VIOLATION        SIGSEGV
+ *   0xC00000FD  STATUS_STACK_OVERFLOW          SIGSEGV
+ *   0xC000001D  STATUS_ILLEGAL_INSTRUCTION     SIGILL
+ *   0xC0000094  STATUS_INTEGER_DIVIDE_BY_ZERO  SIGFPE
+ *   0xC0000095  STATUS_INTEGER_OVERFLOW        SIGFPE
+ *   0xC000013A  STATUS_CONTROL_C_EXIT          SIGINT
+ *   any other crash                            SIGABRT
+ *
+ * Anything else is an exit code, of which POSIX keeps the low eight bits, in
+ * the second byte up, where WIFEXITED and WEXITSTATUS look for them: 0 to 255
+ * come back as they went in, and 261 as 5.  A program that passes exit a
+ * number from 0xC0000000 up, -1 among them, or one of the four warnings,
+ * ends as a crash does, and nothing here can tell the two apart. */
+int __wait_status(int exit_status)
+{
+	if(0xC0000005 == exit_status) return SIGSEGV;
+	if(0xC00000FD == exit_status) return SIGSEGV;
+	if(0xC000001D == exit_status) return SIGILL;
+	if(0xC0000094 == exit_status) return SIGFPE;
+	if(0xC0000095 == exit_status) return SIGFPE;
+	if(0xC000013A == exit_status) return SIGINT;
+	if(0xC0000000 == (exit_status & 0xC0000000)) return SIGABRT;
+	if(0x80000001 == exit_status) return SIGABRT;
+	if(0x80000002 == exit_status) return SIGABRT;
+	if(0x80000003 == exit_status) return SIGABRT;
+	if(0x80000004 == exit_status) return SIGABRT;
+	return 256 * (exit_status & 255);
+}
+
+/* Wait for one of those to finish.  options is accepted and ignored: WNOHANG
+ * would be a zero timeout on the wait below, and nothing here asks for it.
+ *
+ * The status goes back in the shape POSIX gives it, so that a caller's
+ * WIFEXITED and WEXITSTATUS, or WIFSIGNALED and WTERMSIG, read it as they
+ * would anywhere: __wait_status says how a Windows exit status maps onto
+ * it. */
+int waitpid(int pid, int* status_ptr, int options)
+{
+	int exit_status;
+
+	if(0 > __wait_exit_status(pid, &exit_status)) return -1;
+
+	if(NULL != status_ptr) status_ptr[0] = __wait_status(exit_status);
 	return pid;
 }
 
-/* Start a program, wait for it, and answer with what it exited with.
+/* Start a program, wait for it, and answer with what it exited with, or with
+ * the number of the signal it was reported as if it crashed.  That is what
+ * kaem's what_exit makes of a status where kaem forks and waits, so a
+ * command's status is the same number either way.
  *
  * This is the shape uefi/unistd.c gives the same operation, and the name
  * matches on purpose: a caller that cannot fork is written against spawn,
  * and UEFI cannot fork either.  kaem has exactly one #ifdef in it for this,
  * and reaching for the same name means that one #ifdef answers for both.
  *
- * The three lines are execve without the exit -- a shell has more script to
- * read once the command is done.
+ * The lines down to the wait are execve without the exit -- a shell has more
+ * script to read once the command is done.
  */
 int spawn(char* file_name, char** argv, char** envp)
 {
 	int pid;
-	int* status;
+	int status;
 
 	pid = __spawn(file_name, argv, envp);
 	if(0 >= pid) return -1;
 
-	status = calloc(1, 4);
-	if(0 > waitpid(pid, status, 0)) return -1;
-	return status[0] / 256;
+	if(0 > waitpid(pid, &status, 0)) return -1;
+	if(0 != (127 & status)) return 127 & status;
+	return status / 256;
 }
 
 /* Start a program and become it, as far as anything watching can tell: this
  * does not return, and what this process exits with is what the child exited
- * with.  The image is not replaced, because no Windows call replaces one; the
- * process stays alive doing nothing but waiting. */
+ * with, a crash's NTSTATUS included, so whoever waits for this process sees
+ * what it would have seen of the child.  The image is not replaced, because
+ * no Windows call replaces one; the process stays alive doing nothing but
+ * waiting. */
 int execve(char* file_name, char** argv, char** envp)
 {
 	int pid;
-	int* status;
+	int exit_status;
 
 	pid = __spawn(file_name, argv, envp);
 	if(0 >= pid) return -1;
 
-	status = calloc(1, 4);
-	if(0 > waitpid(pid, status, 0)) return -1;
-	exit(status[0] / 256);
+	if(0 > __wait_exit_status(pid, &exit_status)) return -1;
+	exit(exit_status);
 }
 
 /* The clone as Windows offers it, with nothing set up by hand.
